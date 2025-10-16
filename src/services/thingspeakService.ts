@@ -224,11 +224,15 @@ class ThingSpeakService {
   /**
    * Fetch historical data for charts (last 24 hours)
    */
-  async getHistoricalData(hours: number = 24): Promise<HistoricalData[]> {
+  async getHistoricalData(
+    hours: number = 24,
+    forExport: boolean = false
+  ): Promise<HistoricalData[]> {
     try {
-      // Check cache for historical data
+      // Don't use cache for export to get fresh data
       const now = Date.now();
       if (
+        !forExport &&
         this.cache.historicalData.length > 0 &&
         now - this.cache.historyTimestamp < this.historyCacheTimeout
       ) {
@@ -262,22 +266,28 @@ class ThingSpeakService {
             entry.field1 && !isNaN(parseFloat(entry.field1))
         )
         .map((entry: ThingSpeakEntry) => ({
-          time: this.formatTimeForChart(entry.created_at),
+          time: forExport
+            ? this.formatDateTimeForExcel(entry.created_at)
+            : this.formatTimeForChart(entry.created_at),
           level: Math.round(parseFloat(entry.field1 || "0")),
           temperature: entry.field2 ? parseFloat(entry.field2) : undefined,
         }))
         .reverse(); // ThingSpeak returns newest first, we want oldest first for charts
 
-      // Sample data if we have too many points (keep every nth point for performance)
-      const sampledData = this.sampleData(historicalData, 24); // 24 points max for chart
+      // For export, return all data; for charts, sample it
+      const finalData = forExport
+        ? historicalData
+        : this.sampleData(historicalData, 24);
 
-      this.cache.historicalData = sampledData;
-      this.cache.historyTimestamp = now;
+      if (!forExport) {
+        this.cache.historicalData = finalData;
+        this.cache.historyTimestamp = now;
+      }
 
       console.log(
-        `Successfully fetched ${sampledData.length} historical data points`
+        `Successfully fetched ${finalData.length} historical data points`
       );
-      return sampledData;
+      return finalData;
     } catch (error) {
       console.error("Error fetching historical data:", error);
       return this.generateFallbackHistoricalData();
@@ -372,6 +382,19 @@ class ThingSpeakService {
       minute: "2-digit",
       hour12: false,
     });
+  }
+
+  /**
+   * Format timestamp for Excel export
+   */
+  private formatDateTimeForExcel(timestamp: string): string {
+    const date = new Date(timestamp);
+    const day = String(date.getDate()).padStart(2, "0");
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const year = date.getFullYear();
+    const hours = String(date.getHours()).padStart(2, "0");
+    const minutes = String(date.getMinutes()).padStart(2, "0");
+    return `${day}/${month}/${year}, ${hours}:${minutes}`;
   }
 
   /**

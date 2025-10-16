@@ -19,6 +19,7 @@ import {
   Menu,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { Badge } from "./ui/badge";
 import { Progress } from "./ui/progress";
@@ -28,9 +29,23 @@ import thingSpeakService, {
   WaterLevelData,
   HistoricalData,
 } from "../services/thingspeakService";
+import excelExportService from "../services/excelExportService";
+import usageService, {
+  UsageSummary,
+  WaterUsageData,
+} from "../services/usageService";
 
 interface WaterLevelDashboardProps {
   onLogout: () => void;
+}
+
+type AlertType = "danger" | "warning" | "info";
+interface Alert {
+  id: number;
+  type: AlertType;
+  message: string;
+  timestamp: string;
+  resolved: boolean;
 }
 
 export default function WaterLevelDashboard({
@@ -38,6 +53,7 @@ export default function WaterLevelDashboard({
 }: WaterLevelDashboardProps) {
   // Screen size tracking for responsive design
   const [screenWidth, setScreenWidth] = useState(window.innerWidth);
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
 
   // Mobile menu state
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -45,19 +61,40 @@ export default function WaterLevelDashboard({
   // Real-time data states
   const [waterData, setWaterData] = useState<WaterLevelData>({
     waterLevel: 0,
-    tankCapacity: 10000,
+    tankCapacity: 1000,
     pumpStatus: "OFF",
     timestamp: new Date().toISOString(),
     lastUpdate: "Loading...",
   });
 
   const [historicalData, setHistoricalData] = useState<HistoricalData[]>([]);
+  const [usageSummary, setUsageSummary] = useState<UsageSummary>({
+    daily: { usage: 0, intake: 0, net: 0, efficiency: 0 },
+    monthly: { usage: 0, intake: 0, net: 0, efficiency: 0, averageDaily: 0 },
+    yearly: {
+      usage: 0,
+      intake: 0,
+      net: 0,
+      efficiency: 0,
+      averageDaily: 0,
+      averageMonthly: 0,
+    },
+  });
+  const [historicalUsage, setHistoricalUsage] = useState<any[]>([]);
+  const [hourlyUsage, setHourlyUsage] = useState<number[]>(
+    new Array(24).fill(0)
+  );
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<
     "connected" | "disconnected" | "error"
   >("disconnected");
   const [lastFetchTime, setLastFetchTime] = useState<Date>(new Date());
+
+  // Smart pump status tracking
+  const [waterLevelHistory, setWaterLevelHistory] = useState<number[]>([]);
+  const [pumpStatus, setPumpStatus] = useState<"ON" | "OFF">("OFF");
 
   // UPDATED: Auto-refresh interval changed to 3 seconds for real-time monitoring
   const REFRESH_INTERVAL = 3000; // Changed from 30000 (30s) to 3000 (3s)
@@ -99,32 +136,101 @@ export default function WaterLevelDashboard({
     return () => document.removeEventListener("keydown", handleEscape);
   }, [isMobileMenuOpen]);
 
+  // Smart pump status logic based on water level trends
+  const determinePumpStatus = useCallback(
+    (currentLevel: number, levelHistory: number[]): "ON" | "OFF" => {
+      if (levelHistory.length < 3) return "OFF"; // Need at least 3 readings for trend analysis
+
+      const recentReadings = levelHistory.slice(-5); // Use last 5 readings for trend
+      const averageChange =
+        recentReadings.reduce((acc, level, index) => {
+          if (index === 0) return acc;
+          return acc + (level - recentReadings[index - 1]);
+        }, 0) /
+        (recentReadings.length - 1);
+
+      // Determine pump status based on trend
+      if (averageChange > 0.5) {
+        // Water level is increasing significantly - pump should be ON
+        return "ON";
+      } else if (averageChange < -0.2) {
+        // Water level is decreasing - pump should be OFF
+        return "OFF";
+      } else {
+        // Level is relatively stable - keep current status or turn OFF if level is adequate
+        return currentLevel > 60 ? "OFF" : "ON";
+      }
+    },
+    []
+  );
+
   // Fetch current water level data
-  const fetchCurrentData = useCallback(async (showRefreshing = false) => {
-    try {
-      if (showRefreshing) setIsRefreshing(true);
+  const fetchCurrentData = useCallback(
+    async (showRefreshing = false) => {
+      try {
+        if (showRefreshing) setIsRefreshing(true);
 
-      const data = await thingSpeakService.getCurrentWaterLevel();
-      setWaterData(data);
-      setConnectionStatus(
-        data.lastUpdate === "Connection Error" ? "error" : "connected"
-      );
-      setLastFetchTime(new Date());
+        const data = await thingSpeakService.getCurrentWaterLevel();
 
-      // Log real-time updates for debugging
-      console.log(`🔄 Real-time update (${new Date().toLocaleTimeString()}):`, {
-        waterLevel: data.waterLevel,
-        pumpStatus: data.pumpStatus,
-        lastUpdate: data.lastUpdate,
-      });
-    } catch (error) {
-      console.error("Error fetching current data:", error);
-      setConnectionStatus("error");
-    } finally {
-      if (showRefreshing) setIsRefreshing(false);
-    }
-  }, []);
+        // Update water level history for pump logic
+        setWaterLevelHistory((prev) => {
+          const newHistory = [...prev, data.waterLevel].slice(-10); // Keep last 10 readings
 
+          // Determine smart pump status
+          const smartPumpStatus = determinePumpStatus(
+            data.waterLevel,
+            newHistory
+          );
+          setPumpStatus(smartPumpStatus);
+
+          // Update data with smart pump status
+          const updatedData = { ...data, pumpStatus: smartPumpStatus };
+          setWaterData(updatedData);
+
+          console.log(
+            `🔄 Smart Pump Logic (${new Date().toLocaleTimeString()}):`,
+            {
+              waterLevel: data.waterLevel,
+              trend:
+                newHistory.length > 1
+                  ? (
+                      data.waterLevel - newHistory[newHistory.length - 2]
+                    ).toFixed(2)
+                  : "0",
+              pumpStatus: smartPumpStatus,
+              history: newHistory.slice(-5),
+            }
+          );
+
+          return newHistory;
+        });
+
+        // Set connection status based on data quality and recency
+        if (data.lastUpdate === "Connection Error") {
+          setConnectionStatus("error");
+        } else {
+          // Check if data is recent (within last 10 minutes)
+          const dataTime = new Date(data.timestamp);
+          const now = new Date();
+          const diffMinutes =
+            (now.getTime() - dataTime.getTime()) / (1000 * 60);
+
+          if (diffMinutes > 2) {
+            setConnectionStatus("disconnected");
+          } else {
+            setConnectionStatus("connected");
+          }
+        }
+        setLastFetchTime(new Date());
+      } catch (error) {
+        console.error("Error fetching current data:", error);
+        setConnectionStatus("error");
+      } finally {
+        if (showRefreshing) setIsRefreshing(false);
+      }
+    },
+    [determinePumpStatus]
+  );
   // Fetch historical data for charts
   const fetchHistoricalData = useCallback(async () => {
     try {
@@ -132,6 +238,21 @@ export default function WaterLevelDashboard({
       setHistoricalData(data);
     } catch (error) {
       console.error("Error fetching historical data:", error);
+    }
+  }, []);
+
+  //Fetch usage data
+  const fetchUsageData = useCallback(async () => {
+    try {
+      const summary = usageService.getUsageSummary();
+      const historical = usageService.getHistoricalUsage(30);
+      const hourly = usageService.getTodayHourlyUsage();
+
+      setUsageSummary(summary);
+      setHistoricalUsage(historical);
+      setHourlyUsage(hourly);
+    } catch (error) {
+      console.error("Error fetching usage data:", error);
     }
   }, []);
 
@@ -148,6 +269,38 @@ export default function WaterLevelDashboard({
 
     loadInitialData();
   }, [fetchCurrentData, fetchHistoricalData]);
+
+  // Export to Excel
+  const handleExport = async () => {
+    if (!waterData || !usageSummary) {
+      toast.error("No data available to export");
+      return;
+    }
+
+    setExporting(true);
+    toast("Fetching data from ThingSpeak... This may take a moment.");
+
+    try {
+      const historicalUsage = usageService.getHistoricalUsage(365);
+      const result = await excelExportService.exportToExcel(
+        waterData,
+        historicalData,
+        usageSummary,
+        historicalUsage
+      );
+
+      if (result.success) {
+        toast.success(`Excel report exported successfully: ${result.filename}`);
+      } else {
+        toast.error(`Export failed: ${result.error}`);
+      }
+    } catch (error) {
+      console.error("Export error:", error);
+      toast.error("Failed to export data. Please try again.");
+    } finally {
+      setExporting(false);
+    }
+  };
 
   // UPDATED: Set up 3-second auto-refresh for real-time monitoring
   useEffect(() => {
@@ -168,7 +321,6 @@ export default function WaterLevelDashboard({
     console.log("🔄 Manual refresh triggered");
 
     await Promise.all([fetchCurrentData(true), fetchHistoricalData()]);
-    setIsMobileMenuOpen(false); // Close mobile menu after action
   };
 
   // Handle logout with menu close
@@ -178,74 +330,87 @@ export default function WaterLevelDashboard({
   };
 
   // Generate alerts based on real data
-  const generateAlerts = () => {
-    const alerts: Array<{
-      id: number;
-      type: "info" | "warning" | "danger";
-      message: string;
-      timestamp: string;
-      resolved: boolean;
-    }> = [];
-
-    const formatTimestamp = (minutesAgo: number) =>
-      minutesAgo === 0 ? "justnow" : `${minutesAgo} minute(s)`;
-
-    const now = new Date();
+  const generateAlerts = (): Alert[] => {
+    const alerts: Alert[] = [];
 
     if (waterData.waterLevel < 20) {
       alerts.push({
-        id: Date.now(),
+        id: 1,
         type: "danger" as const,
         message: `🚨 Critical: Water level at ${waterData.waterLevel}% - immediate attention required`,
-        timestamp: formatTimestamp(0),
+        timestamp: "0 minutes ago",
         resolved: false,
       });
     } else if (waterData.waterLevel < 40) {
       alerts.push({
-        id: Date.now() + 1,
+        id: 2,
         type: "warning" as const,
         message: `⚠️ Warning: Water level low at ${waterData.waterLevel}%`,
-        timestamp: formatTimestamp(1),
+        timestamp: "1 minute ago",
         resolved: false,
       });
     }
 
-    if (waterData.pumpStatus === "OFF" && waterData.waterLevel < 60) {
+    if (pumpStatus === "OFF" && waterData.waterLevel < 60) {
       alerts.push({
-        id: Date.now() + 2,
+        id: 3,
         type: "warning" as const,
-        message: "⚠️ Pump is OFF while water level is below optimal range",
-        timestamp: formatTimestamp(2),
+        message:
+          "⚠️ Smart pump is OFF while water level is below optimal range",
+        timestamp: "2 minutes ago",
         resolved: false,
       });
+    }
+
+    // Add pump trend alerts
+    if (pumpStatus === "ON" && waterLevelHistory.length > 3) {
+      const recentTrend = waterLevelHistory.slice(-3);
+      const avgChange =
+        recentTrend.reduce((acc, level, index) => {
+          if (index === 0) return acc;
+          return acc + (level - recentTrend[index - 1]);
+        }, 0) /
+        (recentTrend.length - 1);
+
+      if (avgChange > 0.5) {
+        alerts.push({
+          id: 7,
+          type: "info" as const,
+          message: `✅ Smart pump activated - water level increasing (${avgChange.toFixed(
+            1
+          )}%/cycle)`,
+          timestamp: "Just now",
+          resolved: true,
+        });
+      }
     }
 
     if (connectionStatus === "error") {
       alerts.push({
-        id: Date.now() + 3,
+        id: 4,
         type: "danger" as const,
         message: "❌ Connection to ESP8266 sensor lost",
-        timestamp: formatTimestamp(0),
+        timestamp: "Just now",
         resolved: false,
       });
     }
 
     if (waterData.batteryLevel && waterData.batteryLevel < 20) {
       alerts.push({
-        id: Date.now() + 4,
+        id: 5,
         type: "warning" as const,
         message: `🔋 Sensor battery low: ${waterData.batteryLevel}%`,
-        timestamp: formatTimestamp(5),
+        timestamp: "5 minutes ago",
         resolved: false,
       });
     }
 
     // Add some resolved alerts for demo
     alerts.push({
-      id: Date.now() + 5,
+      id: 6,
       type: "info" as const,
       message: "✅ Daily sensor calibration completed successfully",
-      timestamp: formatTimestamp(30),
+      timestamp: "30 minutes ago",
       resolved: true,
     });
 
@@ -254,11 +419,11 @@ export default function WaterLevelDashboard({
 
   const alerts = generateAlerts();
 
-  // Enhanced Line Chart Component with real historical data - Simplified for 320px
+  // Enhanced Line Chart Component with real historical data - Optimized for small screens
   const LineChart = ({ data }: { data: HistoricalData[] }) => {
     const width = is320 ? 280 : is375 ? 320 : 700;
-    const height = is320 ? 200 : is375 ? 240 : 320;
-    const padding = is320 ? 40 : 80;
+    const height = is320 ? 180 : is375 ? 220 : 320;
+    const padding = is320 ? 35 : is375 ? 45 : 80;
     const chartWidth = width - padding * 2;
     const chartHeight = height - padding * 2;
 
@@ -266,13 +431,13 @@ export default function WaterLevelDashboard({
       return (
         <div
           className={`w-full ${
-            is320 ? "h-48" : "h-80"
+            is320 ? "h-44" : is375 ? "h-56" : "h-80"
           } flex items-center justify-center text-gray-500`}
         >
           <div className="text-center">
             <WifiOff
               className={`${
-                is320 ? "w-8 h-8" : "w-12 h-12"
+                is320 ? "w-6 h-6" : is375 ? "w-8 h-8" : "w-12 h-12"
               } mx-auto mb-2 text-gray-400`}
             />
             <p className={is320 ? "text-xs" : "text-sm"}>
@@ -286,8 +451,30 @@ export default function WaterLevelDashboard({
       );
     }
 
-    const maxLevel = Math.max(...data.map((d) => d.level), 100);
-    const minLevel = Math.max(0, Math.min(...data.map((d) => d.level)) - 5);
+    // IMPROVED: Reduce data points for better mobile display
+    const getOptimalDataPoints = (data: HistoricalData[]) => {
+      const maxPoints = is320 ? 8 : is375 ? 12 : 24;
+      if (data.length <= maxPoints) return data;
+
+      // Smart sampling: keep first, last, and evenly distributed points
+      const step = Math.floor(data.length / (maxPoints - 2));
+      const sampledData = [data[0]]; // Always keep first point
+
+      for (let i = step; i < data.length - step; i += step) {
+        sampledData.push(data[i]);
+      }
+
+      sampledData.push(data[data.length - 1]); // Always keep last point
+      return sampledData;
+    };
+
+    const chartData = getOptimalDataPoints(data);
+
+    const maxLevel = Math.max(...chartData.map((d) => d.level), 100);
+    const minLevel = Math.max(
+      0,
+      Math.min(...chartData.map((d) => d.level)) - 5
+    );
     const range = maxLevel - minLevel || 1;
 
     // Create smooth curve path using Bézier curves
@@ -302,29 +489,34 @@ export default function WaterLevelDashboard({
         if (i === 0) {
           path += `M ${x} ${y}`;
         } else {
-          const prevX = padding + ((i - 1) / (data.length - 1)) * chartWidth;
-          const prevY =
-            padding + ((maxLevel - data[i - 1].level) / range) * chartHeight;
-          const cpX1 = prevX + (x - prevX) / 3;
-          const cpX2 = x - (x - prevX) / 3;
-          path += ` C ${cpX1} ${prevY}, ${cpX2} ${y}, ${x} ${y}`;
+          // Simplified curve for small screens to improve performance
+          if (is320) {
+            path += ` L ${x} ${y}`;
+          } else {
+            const prevX = padding + ((i - 1) / (data.length - 1)) * chartWidth;
+            const prevY =
+              padding + ((maxLevel - data[i - 1].level) / range) * chartHeight;
+            const cpX1 = prevX + (x - prevX) / 3;
+            const cpX2 = x - (x - prevX) / 3;
+            path += ` C ${cpX1} ${prevY}, ${cpX2} ${y}, ${x} ${y}`;
+          }
         }
       }
       return path;
     };
 
-    const smoothPath = createSmoothPath(data);
+    const smoothPath = createSmoothPath(chartData);
 
     return (
       <div
         className={`w-full ${
-          is320 ? "h-48" : "h-80"
-        } flex items-center justify-center overflow-x-auto`}
+          is320 ? "h-44" : is375 ? "h-56" : "h-80"
+        } flex items-center justify-center`}
       >
         <svg
           width={width}
           height={height}
-          className="rounded-lg min-w-full"
+          className="rounded-lg w-full"
           viewBox={`0 0 ${width} ${height}`}
           preserveAspectRatio="xMidYMid meet"
         >
@@ -378,27 +570,30 @@ export default function WaterLevelDashboard({
             );
           })}
 
-          {/* X-axis labels - show fewer on small screens */}
-          {data
-            .filter(
-              (_, index) =>
-                index %
-                  Math.max(1, Math.floor(data.length / (is320 ? 3 : 6))) ===
-                0
-            )
+          {/* X-axis labels - optimized for readability */}
+          {chartData
+            .filter((_, index) => {
+              const step = is320 ? 2 : is375 ? 3 : 4;
+              return (
+                index % Math.max(1, Math.floor(chartData.length / step)) === 0
+              );
+            })
             .map((item, displayIndex) => {
               const actualIndex =
                 displayIndex *
-                Math.max(1, Math.floor(data.length / (is320 ? 3 : 6)));
+                Math.max(
+                  1,
+                  Math.floor(chartData.length / (is320 ? 2 : is375 ? 3 : 4))
+                );
               const x =
-                padding + (actualIndex / (data.length - 1)) * chartWidth;
+                padding + (actualIndex / (chartData.length - 1)) * chartWidth;
               return (
                 <text
                   key={displayIndex}
                   x={x}
-                  y={height - padding + (is320 ? 20 : 30)}
+                  y={height - padding + (is320 ? 15 : is375 ? 20 : 30)}
                   textAnchor="middle"
-                  fontSize={is320 ? "8" : "13"}
+                  fontSize={is320 ? "8" : is375 ? "9" : "13"}
                   fill="#6B7280"
                   fontFamily="Inter, Poppins, sans-serif"
                   fontWeight="500"
@@ -428,42 +623,36 @@ export default function WaterLevelDashboard({
             }}
           />
 
-          {/* Data points - show fewer on small screens */}
-          {data
-            .filter(
-              (_, index) =>
-                index %
-                  Math.max(1, Math.floor(data.length / (is320 ? 6 : 12))) ===
-                0
-            )
-            .map((item, displayIndex) => {
-              const actualIndex =
-                displayIndex *
-                Math.max(1, Math.floor(data.length / (is320 ? 6 : 12)));
-              const x =
-                padding + (actualIndex / (data.length - 1)) * chartWidth;
-              const y =
-                padding + ((maxLevel - item.level) / range) * chartHeight;
-              return (
-                <g key={actualIndex}>
-                  <circle
-                    cx={x}
-                    cy={y}
-                    r={is320 ? "4" : "7"}
-                    fill="#3B82F6"
-                    stroke="white"
-                    strokeWidth={is320 ? "2" : "4"}
-                    className="hover:r-9 transition-all cursor-pointer"
-                    style={{
-                      filter: "drop-shadow(0 0 8px rgba(59, 130, 246, 0.4))",
-                    }}
-                  />
-                  <title>{`${item.time}: ${item.level}%${
-                    item.temperature ? `, ${item.temperature}°C` : ""
-                  }`}</title>
-                </g>
-              );
-            })}
+          {/* Data points - optimized for small screens */}
+          {chartData.map((item, index) => {
+            const x = padding + (index / (chartData.length - 1)) * chartWidth;
+            const y = padding + ((maxLevel - item.level) / range) * chartHeight;
+
+            // Show points more selectively on very small screens
+            const shouldShowPoint = is320
+              ? index === 0 || index === chartData.length - 1 || index % 2 === 0
+              : true;
+
+            return shouldShowPoint ? (
+              <g key={index}>
+                <circle
+                  cx={x}
+                  cy={y}
+                  r={is320 ? "3" : is375 ? "4" : "6"}
+                  fill="#3B82F6"
+                  stroke="white"
+                  strokeWidth={is320 ? "1.5" : is375 ? "2" : "3"}
+                  className="hover:scale-125 transition-all cursor-pointer"
+                  style={{
+                    filter: "drop-shadow(0 0 6px rgba(59, 130, 246, 0.4))",
+                  }}
+                />
+                <title>{`${item.time}: ${item.level}%${
+                  item.temperature ? `, ${item.temperature}°C` : ""
+                }`}</title>
+              </g>
+            ) : null;
+          })}
         </svg>
       </div>
     );
@@ -472,7 +661,7 @@ export default function WaterLevelDashboard({
   if (isLoading) {
     return (
       <div
-        className="flex items-center justify-center bg-gradient-to-br from-blue-50 to-cyan-50"
+        className="min-h-screen flex items-center justify-center bg-gradient-to-br from-blue-50 to-cyan-50"
         style={{ minHeight: "100svh", height: "100vh" }}
       >
         <div className="text-center">
@@ -579,7 +768,7 @@ export default function WaterLevelDashboard({
           boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05)",
         }}
       >
-        <div className="max-w-10xl mx-auto">
+        <div className="max-w-7xl mx-auto">
           {/* Desktop Header - Hide on very small screens */}
           {!isSmallMobile && (
             <div className="hidden lg:flex items-center justify-between">
@@ -1043,7 +1232,7 @@ export default function WaterLevelDashboard({
 
       {/* Main Content with Real IoT Data */}
       <main
-        className={`max-w-10xl mx-auto ${
+        className={`max-w-7xl mx-auto ${
           is320 ? "px-1 py-4" : "px-4 sm:px-6 py-8"
         } relative z-10`}
       >
@@ -1131,7 +1320,7 @@ export default function WaterLevelDashboard({
                     ? lastFetchTime.getHours() +
                       ":" +
                       lastFetchTime.getMinutes().toString().padStart(2, "0")
-                    : `${waterData.lastUpdate}`}
+                    : lastFetchTime.toLocaleTimeString()}
                 </span>
               </div>
             </CardContent>
@@ -1279,7 +1468,7 @@ export default function WaterLevelDashboard({
             </CardContent>
           </Card>
 
-          {/* Additional Sensor Data Card */}
+          {/* Smart Pump Status Card */}
           <Card
             className={`glassmorphism shadow-xl hover:shadow-2xl transition-all duration-300 hover:scale-105 border-white/30 ${
               is320 ? "p-2" : ""
@@ -1295,115 +1484,87 @@ export default function WaterLevelDashboard({
                   is320 ? "text-xs" : "text-sm"
                 } font-semibold text-gray-700`}
               >
-                Sensor Data
+                Smart Pump
               </CardTitle>
               <div
                 className={`${is320 ? "p-2" : "p-3"} rounded-xl shadow-lg`}
                 style={{
-                  background: "linear-gradient(135deg, #8B5CF6, #A78BFA)",
-                  boxShadow: "0 6px 16px rgba(139, 92, 246, 0.3)",
+                  background:
+                    pumpStatus === "ON"
+                      ? "linear-gradient(135deg, #10B981, #34D399)"
+                      : "linear-gradient(135deg, #6B7280, #9CA3AF)",
+                  boxShadow:
+                    pumpStatus === "ON"
+                      ? "0 6px 16px rgba(16, 185, 129, 0.3)"
+                      : "0 6px 16px rgba(107, 114, 128, 0.3)",
                 }}
               >
-                <Clock
-                  className={`${is320 ? "h-3 w-3" : "h-5 w-5"} text-white`}
+                <Zap
+                  className={`${is320 ? "h-3 w-3" : "h-5 w-5"} text-white ${
+                    pumpStatus === "ON" ? "animate-pulse" : ""
+                  }`}
                 />
               </div>
             </CardHeader>
             <CardContent className={is320 ? "p-2" : ""}>
-              <div className={`${is320 ? "space-y-1" : "space-y-2"}`}>
-                {waterData.temperature && (
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center">
-                      <Thermometer
-                        className={`${
-                          is320 ? "w-3 h-3" : "w-4 h-4"
-                        } mr-2 text-orange-500`}
-                      />
-                      <span
-                        className={`${
-                          is320 ? "text-xs" : "text-sm"
-                        } text-gray-600`}
-                      >
-                        Temp
-                      </span>
-                    </div>
-                    <span
-                      className={`${
-                        is320 ? "text-xs" : "text-sm"
-                      } font-semibold text-gray-900`}
-                    >
-                      {waterData.temperature}°C
-                    </span>
-                  </div>
-                )}
-                {waterData.distance && (
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center">
-                      <Activity
-                        className={`${
-                          is320 ? "w-3 h-3" : "w-4 h-4"
-                        } mr-2 text-blue-500`}
-                      />
-                      <span
-                        className={`${
-                          is320 ? "text-xs" : "text-sm"
-                        } text-gray-600`}
-                      >
-                        Distance
-                      </span>
-                    </div>
-                    <span
-                      className={`${
-                        is320 ? "text-xs" : "text-sm"
-                      } font-semibold text-gray-900`}
-                    >
-                      {waterData.distance}cm
-                    </span>
-                  </div>
-                )}
-                {waterData.batteryLevel && (
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center">
-                      <Battery
-                        className={`${
-                          is320 ? "w-3 h-3" : "w-4 h-4"
-                        } mr-2 text-green-500`}
-                      />
-                      <span
-                        className={`${
-                          is320 ? "text-xs" : "text-sm"
-                        } text-gray-600`}
-                      >
-                        Battery
-                      </span>
-                    </div>
-                    <span
-                      className={`${
-                        is320 ? "text-xs" : "text-sm"
-                      } font-semibold text-gray-900`}
-                    >
-                      {waterData.batteryLevel}%
-                    </span>
-                  </div>
-                )}
-                <div
-                  className={`flex items-center justify-between ${
-                    is320 ? "pt-1" : "pt-2"
-                  } border-t border-gray-200`}
+              <div
+                className={`${is320 ? "text-xl" : "text-3xl"} font-bold ${
+                  pumpStatus === "ON" ? "text-green-600" : "text-gray-600"
+                } ${is320 ? "mb-2" : "mb-3"}`}
+              >
+                {pumpStatus}
+              </div>
+              <div
+                className={`flex items-center ${
+                  is320 ? "space-x-2 mb-2" : "space-x-3 mb-3"
+                }`}
+              >
+                <Badge
+                  variant={pumpStatus === "ON" ? "default" : "outline"}
+                  className={`${
+                    pumpStatus === "ON"
+                      ? "bg-green-100 text-green-800 shadow-sm font-semibold animate-pulse"
+                      : "bg-gray-100 text-gray-600 shadow-sm font-semibold"
+                  } ${is320 ? "px-2 py-0 text-xs" : "px-3 py-1"}`}
                 >
-                  <span
-                    className={`${is320 ? "text-xs" : "text-xs"} text-gray-500`}
-                  >
-                    Live Updates
-                  </span>
-                  <span
-                    className={`${
-                      is320 ? "text-xs" : "text-xs"
-                    } font-medium text-green-600 animate-pulse`}
-                  >
-                    Every 3s
-                  </span>
-                </div>
+                  {pumpStatus === "ON" ? "ACTIVE" : "STANDBY"}
+                </Badge>
+                <div
+                  className={`${is320 ? "w-2 h-2" : "w-3 h-3"} rounded-full ${
+                    pumpStatus === "ON"
+                      ? "bg-green-500 animate-pulse shadow-green-300"
+                      : "bg-gray-400"
+                  } shadow-lg`}
+                ></div>
+              </div>
+              <p
+                className={`${
+                  is320 ? "text-xs" : "text-sm"
+                } text-gray-600 mb-1`}
+              >
+                {pumpStatus === "ON"
+                  ? "Auto-activated by trend"
+                  : "Smart monitoring"}
+              </p>
+              <div
+                className={`flex items-center justify-between ${
+                  is320 ? "pt-1" : "pt-2"
+                } border-t border-gray-200`}
+              >
+                <span
+                  className={`${is320 ? "text-xs" : "text-xs"} text-gray-500`}
+                >
+                  AI Logic
+                </span>
+                <span
+                  className={`${
+                    is320 ? "text-xs" : "text-xs"
+                  } font-medium text-blue-600`}
+                >
+                  {waterLevelHistory.length > 3
+                    ? "Trend Analysis"
+                    : "Learning..."}
+                </span>
               </div>
             </CardContent>
           </Card>
@@ -1448,7 +1609,7 @@ export default function WaterLevelDashboard({
               <TankVisualization
                 waterLevel={waterData.waterLevel}
                 tankCapacity={waterData.tankCapacity}
-                pumpStatus={waterData.pumpStatus}
+                pumpStatus={pumpStatus}
                 connectionStatus={connectionStatus}
                 temperature={waterData.temperature}
                 distance={waterData.distance}
@@ -1681,7 +1842,7 @@ export default function WaterLevelDashboard({
                   <div className="flex justify-between items-center">
                     <span className="text-sm text-gray-600">Last Sync</span>
                     <span className="text-sm font-semibold text-gray-900">
-                      {waterData.lastUpdate}
+                      {lastFetchTime.toLocaleTimeString()}
                     </span>
                   </div>
                   <div className="flex justify-between items-center">
@@ -1758,6 +1919,28 @@ export default function WaterLevelDashboard({
                   <Button
                     variant="outline"
                     className="w-full text-purple-700 border-purple-200 hover:bg-purple-50"
+                    onClick={async () => {
+                      try {
+                        // Optional: show some loading state
+                        const result = await excelExportService.exportToExcel(
+                          waterData,
+                          historicalData,
+                          usageSummary,
+                          historicalUsage
+                        );
+
+                        if (result.success) {
+                          alert(`Excel file downloaded: ${result.filename}`);
+                        } else {
+                          alert(`Failed to export Excel file: ${result.error}`);
+                        }
+                      } catch (error) {
+                        console.error(error);
+                        alert(
+                          "An unexpected error occurred while exporting Excel."
+                        );
+                      }
+                    }}
                   >
                     Export Data
                   </Button>

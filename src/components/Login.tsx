@@ -31,12 +31,13 @@ export default function Login({ onLogin }: LoginProps) {
       setIsLoading(false);
       if (email === "agricengr@gmail.com" && password === "222956") {
         setMessage({ type: "success", text: "Login successful!" });
-        setIsLoading(false);
+        setTimeout(() => setMessage(""), 2500); // Auto-hide message
         setTimeout(() => {
           onLogin();
         }, 1500);
       } else {
         setMessage({ type: "error", text: "Invalid email or password." });
+        setTimeout(() => setMessage(""), 3000); // Auto-hide error
       }
     }, 2000);
   };
@@ -237,15 +238,6 @@ export default function Login({ onLogin }: LoginProps) {
                   </>
                 )}
               </Button>
-              {message && (
-                <div
-                  className={`text-sm mt-2 text-center ${
-                    message.type === "error" ? "text-red-600" : "text-green-600"
-                  } font-medium`}
-                >
-                  {message.text}
-                </div>
-              )}
             </form>
 
             {/* Quick Access Info */}
@@ -273,21 +265,36 @@ export default function Login({ onLogin }: LoginProps) {
         </div>
       </div>
 
+      {/* ✅ Floating Message (top-right corner) */}
+      {message && (
+        <div
+          className={`fixed top-4 right-4 px-4 py-3 rounded-lg shadow-lg text-white transition-all duration-500 ${
+            message.type === "success"
+              ? "bg-green-500 animate-slide-in"
+              : "bg-red-500 animate-slide-in"
+          }`}
+          style={{ zIndex: 9999 }}
+        >
+          {message.text}
+        </div>
+      )}
+
       {/* Custom CSS for animations */}
       <style>{`
         @keyframes fade-in {
-          from {
-            opacity: 0;
-            transform: translateY(20px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
+          from { opacity: 0; transform: translateY(20px); }
+          to { opacity: 1; transform: translateY(0); }
         }
-
         .animate-fade-in {
           animation: fade-in 0.6s ease-out;
+        }
+
+        @keyframes slide-in {
+          from { opacity: 0; transform: translateX(100%); }
+          to { opacity: 1; transform: translateX(0); }
+        }
+        .animate-slide-in {
+          animation: slide-in 0.4s ease-out;
         }
       `}</style>
     </div>
